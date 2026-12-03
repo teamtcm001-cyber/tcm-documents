@@ -14,6 +14,7 @@ import ProjectMembersPanel from './ProjectMembersPanel.jsx'
 import { useAuth } from '../auth/AuthContext.jsx'
 import { CoContact } from './TrackingBits.jsx'
 import { useZipDownload } from './ZipDownload.jsx'
+import ChangeTypeDialog from './ChangeTypeDialog.jsx'
 import { fmtBytes, planZip } from '../utils/zipDownload.js'
 
 // version groups (type + base name, newest first), the groups that pass the search / type filter, and the rows on screen
@@ -36,7 +37,7 @@ function layoutFiles(files, filter, search, latestOnly) {
   return { groups, filteredKeys, displayedFiles }
 }
 
-function FileRow({ file, canEdit, selected, onToggle, onDelete, onDownload, onPreview }) {
+function FileRow({ file, canEdit, selected, onToggle, onDelete, onDownload, onPreview, onRetype }) {
   const color = TYPE_COLOR[file.type] || '#6B7280'
   const label = TYPE_LABEL[file.type] || file.type
   return (
@@ -76,6 +77,17 @@ function FileRow({ file, canEdit, selected, onToggle, onDelete, onDownload, onPr
         </button>
         {canEdit && (
           <button
+            className="icon-btn"
+            title="เปลี่ยนประเภทเอกสาร"
+            aria-label={`เปลี่ยนประเภทเอกสาร ${file.name}`}
+            onClick={() => onRetype([file])}
+            data-testid="file-retype"
+          >
+            <Icon name="pen" size={15} />
+          </button>
+        )}
+        {canEdit && (
+          <button
             className="icon-btn danger"
             title="ลบ"
             aria-label={`ลบไฟล์ ${file.name}`}
@@ -98,6 +110,7 @@ export default function ProjectDrawer({ project, refreshKey, onClose, onChanged,
   // "สมาชิกโครงการ" tab: the project's managers and admins only (the RPCs enforce it as well)
   const canManage = canManageProject(project?.id)
   const [tab, setTab] = useState('docs') // 'docs' | 'members'
+  const [retype, setRetype] = useState(null) // documents in the change-type dialog
   const tabsId = useId()
   const tabRefs = { docs: useRef(null), members: useRef(null) }
   const activeTab = canManage ? tab : 'docs' // the tab disappears (back to documents) if the manager role is lost
@@ -293,6 +306,12 @@ export default function ProjectDrawer({ project, refreshKey, onClose, onChanged,
     await load()
   }
 
+  // the chip of a type disappears with its last document: do not leave the list filtered on it
+  useEffect(() => {
+    if (filter !== 'all' && files.length && !files.some((f) => f.type === filter)) setFilter('all')
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [files])
+
   const { groups, filteredKeys, displayedFiles } = useMemo(
     () => layoutFiles(files, filter, search, showLatestOnly),
     [files, filter, search, showLatestOnly]
@@ -308,6 +327,21 @@ export default function ProjectDrawer({ project, refreshKey, onClose, onChanged,
     })
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [displayedKey])
+
+  // one entry per document (version history) for the change-type dialog
+  const docOf = (key) => ({ key, fileId: groups[key][0].id, ids: groups[key].map((f) => f.id), baseName: groups[key][0].baseName, type: groups[key][0].type, versions: groups[key].length })
+  const openRetype = (chosen) => {
+    const keys = [...new Set(chosen.map((f) => `${f.type}|${f.baseName}`))].filter((k) => groups[k])
+    if (keys.length) setRetype(keys.map(docOf))
+  }
+  const retypeDone = async ({ ok, versions, failed, warnings, toType }) => {
+    warnings.forEach((w) => toast(w, 'err'))
+    // toasted here too: losing access closes this drawer (and the dialog) before the person can read the dialog
+    if (failed.length) toast(`เปลี่ยนประเภทไม่สำเร็จ — ${failed.slice(0, 3).join(' · ')}${failed.length > 3 ? ' …' : ''}`, 'err')
+    if (ok > 0) toast(`เปลี่ยนเป็นประเภท "${TYPE_LABEL[toType]}" แล้ว ${ok} เอกสาร (${versions} เวอร์ชัน)${failed.length ? ` · ไม่สำเร็จ ${failed.length}` : ''}`)
+    await load()
+    onChanged?.()
+  }
 
   if (!project) return null
 
@@ -597,6 +631,7 @@ export default function ProjectDrawer({ project, refreshKey, onClose, onChanged,
                             selected={selected.has(f.id)}
                             onToggle={toggleSelected}
                             onDelete={handleDelete}
+                            onRetype={openRetype}
                             onDownload={handleDownload}
                             onPreview={setPreviewFile}
                           />
@@ -613,6 +648,16 @@ export default function ProjectDrawer({ project, refreshKey, onClose, onChanged,
                 <div className="sel-bar-txt" aria-live="polite">
                   เลือก {selectedPlan.count} ไฟล์ <span className="muted">(ขนาดรวม {fmtBytes(selectedPlan.totalBytes)})</span>
                 </div>
+                {canEdit && (
+                  <button
+                    type="button"
+                    className="btn btn-sm btn-ghost"
+                    onClick={() => openRetype(displayedFiles.filter((f) => selected.has(f.id)))}
+                    data-testid="retype-selected"
+                  >
+                    <Icon name="pen" size={13} /> เปลี่ยนประเภท
+                  </button>
+                )}
                 <button type="button" className="btn btn-sm btn-primary" onClick={downloadSelectedZip} disabled={selectedPlan.count === 0 || zip.busy} data-testid="zip-selected">
                   <Icon name="zip" size={13} /> ดาวน์โหลด Zip
                 </button>
@@ -623,6 +668,9 @@ export default function ProjectDrawer({ project, refreshKey, onClose, onChanged,
       </div>
 
       {zip.dialog}
+      {retype && canEdit && (
+        <ChangeTypeDialog projectId={project.id} docs={retype} allDocs={Object.keys(groups).map(docOf)} onClose={() => setRetype(null)} onDone={retypeDone} />
+      )}
 
       {reindexReport && (
         <ReindexReportModal report={reindexReport} onClose={() => setReindexReport(null)} />

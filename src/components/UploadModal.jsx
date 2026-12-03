@@ -1,9 +1,9 @@
 import { useState, useEffect, useRef } from 'react'
 import Icon from './Icon.jsx'
 import { useToast } from './Toast.jsx'
-import { fetchProjects, uploadFile, logActivity } from '../api/supabase.js'
+import { fetchProjects, uploadFile, logActivity, fetchFamilyTypes } from '../api/supabase.js'
 import { useAuth } from '../auth/AuthContext.jsx'
-import { fmtSize, detectType, detectVersion, TYPE_LABEL, TYPE_COLOR, TYPE_KEYS } from '../utils/format.js'
+import { fmtSize, detectType, detectVersion, storedBaseName, TYPE_LABEL, TYPE_COLOR, TYPE_KEYS } from '../utils/format.js'
 import { extractTextDetailed, RESULT } from '../utils/textExtract.js'
 
 // errors that make every further file in this batch fail too (no access, session over, server unreachable, throttled)
@@ -44,12 +44,52 @@ export default function UploadModal({ onClose, onUploaded }) {
       name: f.name,
       size: Math.round(f.size / 1024),
       type: type === 'auto' ? detectType(f.name) : type,
+      manual: type !== 'auto', // chosen by the person: never re-classified
+      inherited: '', // auto: id of the project whose earlier version gave this type ('' = detected from the name)
       version: detectVersion(f.name),
       progress: 0,
       done: false,
     }))
     setItems((prev) => [...prev, ...arr])
   }
+
+  // the global choice applies to every file not uploaded yet
+  const changeGlobalType = (value) => {
+    setType(value)
+    setItems((prev) =>
+      prev.map((x) =>
+        x.done ? x : { ...x, type: value === 'auto' ? detectType(x.name) : value, manual: value !== 'auto', inherited: '' },
+      ),
+    )
+  }
+  const changeItemType = (id, value) => {
+    setItems((prev) => prev.map((x) => (x.id === id ? { ...x, type: value, manual: true, inherited: '' } : x)))
+  }
+
+  // "auto" files: a newer version of a document already in the project keeps that document's type
+  // (otherwise a corrected type would be lost and the versions would split into two histories)
+  const autoKey = items.filter((x) => !x.manual && !x.done).map((x) => x.name).join('\n')
+  useEffect(() => {
+    if (!projId || !autoKey || submitting) return undefined // while uploading the loop decides the types
+    let alive = true
+    // a type taken from ANOTHER project's documents must not survive a project change
+    setItems((prev) => prev.map((x) => (x.inherited && x.inherited !== projId ? { ...x, type: detectType(x.name), inherited: '' } : x)))
+    fetchFamilyTypes(projId, autoKey.split('\n'))
+      .then((found) => {
+        if (!alive) return
+        setItems((prev) =>
+          prev.map((x) => {
+            if (x.manual || x.done) return x
+            const t = found[x.name]
+            return { ...x, type: t || detectType(x.name), inherited: t ? projId : '' }
+          }),
+        )
+      })
+      .catch((e) => console.warn('existing document types unavailable:', e?.message))
+    return () => {
+      alive = false
+    }
+  }, [projId, autoKey, submitting])
 
   const onDrop = (e) => {
     e.preventDefault()
@@ -73,6 +113,26 @@ export default function UploadModal({ onClose, onUploaded }) {
     setSubmitting(true)
     let ok = 0
     let fail = 0
+    // settle the "auto" types once more (the person may have pressed confirm before the lookup answered)
+    let found = null
+    const autoNames = items.filter((x) => !x.manual && !x.done).map((x) => x.name)
+    try {
+      found = await fetchFamilyTypes(projId, autoNames)
+    } catch (e) {
+      console.warn('existing document types unavailable:', e?.message)
+      toast('ตรวจประเภทของเวอร์ชันเดิมไม่สำเร็จ — ใช้ประเภทที่แสดงในรายการ กรุณาตรวจหลังอัปโหลด', 'err')
+    }
+    // a later version in the SAME batch follows the type just saved for the same name + extension
+    const batch = new Map()
+    const versionKey = (name) => `${storedBaseName(name)}|${name.split('.').pop().toLowerCase()}`
+    const finalType = (x) => {
+      if (x.manual) return x.type
+      if (batch.has(versionKey(x.name))) return batch.get(versionKey(x.name))
+      if (found) return found[x.name] || detectType(x.name)
+      return x.inherited === projId ? x.type : detectType(x.name)
+    }
+    // show what will really be saved
+    setItems((prev) => prev.map((x) => (x.done ? x : { ...x, type: finalType(x), inherited: !x.manual && (found ? found[x.name] : x.inherited === projId) ? projId : '' })))
     for (const it of items) {
       try {
         // An empty file cannot be uploaded (the server refuses size 0): say so plainly, before any extraction/upload.
@@ -116,7 +176,10 @@ export default function UploadModal({ onClose, onUploaded }) {
           lastPct = p
           setItems((prev) => prev.map((x) => (x.id === it.id ? { ...x, progress: p } : x)))
         }
-        const saved = await uploadFile(projId, it.file, it.type, null, contentText, onProgress)
+        const savedType = finalType(it)
+        setItems((prev) => prev.map((x) => (x.id === it.id ? { ...x, type: savedType } : x)))
+        const saved = await uploadFile(projId, it.file, savedType, null, contentText, onProgress)
+        batch.set(versionKey(it.name), savedType)
         // saved, but the "latest version" bookkeeping could not be completed: warn, do not fail the upload
         if (saved?._warning) toast(`${it.name}: ${saved._warning}`, 'err')
         try {
@@ -154,7 +217,7 @@ export default function UploadModal({ onClose, onUploaded }) {
           </button>
         </div>
         <div className="modal-body">
-          <div style={{ display: 'grid', gridTemplateColumns: '1fr 1fr', gap: 12 }}>
+          <div style={{ display: 'grid', gridTemplateColumns: 'repeat(auto-fit, minmax(min(220px, 100%), 1fr))', gap: 12 }}>
             <div className="field" style={{ marginBottom: 0 }}>
               <label>โครงการ</label>
               {projects.length === 0 ? (
@@ -162,7 +225,7 @@ export default function UploadModal({ onClose, onUploaded }) {
                   ไม่มีโครงการที่คุณมีสิทธิ์อัปโหลด
                 </div>
               ) : (
-                <select value={projId} onChange={(e) => setProjId(e.target.value)}>
+                <select value={projId} onChange={(e) => setProjId(e.target.value)} disabled={submitting}>
                   {projects.map((p) => (
                     <option key={p.id} value={p.id}>
                       {p.name} ({p.code})
@@ -173,7 +236,7 @@ export default function UploadModal({ onClose, onUploaded }) {
             </div>
             <div className="field" style={{ marginBottom: 0 }}>
               <label>ประเภทเอกสาร</label>
-              <select value={type} onChange={(e) => setType(e.target.value)}>
+              <select value={type} onChange={(e) => changeGlobalType(e.target.value)} disabled={submitting} data-testid="upload-type-all">
                 <option value="auto">🤖 จัดประเภทอัตโนมัติ</option>
                 {TYPE_KEYS.map((k) => (
                   <option key={k} value={k}>
@@ -235,7 +298,23 @@ export default function UploadModal({ onClose, onUploaded }) {
                       {it.name}
                     </div>
                     <div style={{ fontSize: 11, color: 'var(--gray-500)' }}>
-                      {TYPE_LABEL[it.type] || it.type} {it.version ? `· ${it.version}` : ''} · {fmtSize(it.size)}
+                      {it.version ? `${it.version} · ` : ''}{fmtSize(it.size)}
+                    </div>
+                    <div className="upload-type">
+                      <select
+                        value={it.type}
+                        onChange={(e) => changeItemType(it.id, e.target.value)}
+                        disabled={submitting || it.done}
+                        aria-label={`ประเภทเอกสารของ ${it.name}`}
+                        data-testid="upload-item-type"
+                      >
+                        {TYPE_KEYS.map((k) => (
+                          <option key={k} value={k}>
+                            {TYPE_LABEL[k]}
+                          </option>
+                        ))}
+                      </select>
+                      {it.inherited && <span className="muted">ตามเวอร์ชันเดิม</span>}
                     </div>
                     {it.note && (
                       <div style={{ fontSize: 11, color: 'var(--gray-500)' }} data-testid="upload-note" aria-live="polite">

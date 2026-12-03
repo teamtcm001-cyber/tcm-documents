@@ -124,6 +124,11 @@ export const deriveBaseName = (filename) => {
     .replace(/[_\s-]*(rev\s*\d+|v\d+|\d{4}-\d{2}-\d{2})/i, '')
 }
 
+// files.base_name of an uploaded file name (what uploadFile stores): extension and a trailing version
+// suffix removed. Versions of one document = same project + type + base_name.
+export const storedBaseName = (fileName) =>
+  String(fileName || '').replace(/\.\w+$/, '').replace(/_(rev\s*\d+|v\d+|\d{4}-\d{2}-\d{2})$/i, '')
+
 // Convert Supabase file row -> UI file
 export const normalizeFile = (row) => ({
   id: row.id,

@@ -1,7 +1,7 @@
 import { createClient } from '@supabase/supabase-js';
 import { uploadToDrive, discardDriveUpload } from '../utils/googleDrive.js';
 import { MEMBER_ROLES } from '../utils/roles.js';
-import { isOcrNoText } from '../utils/format.js';
+import { isOcrNoText, storedBaseName, TYPE_KEYS, TYPE_LABEL } from '../utils/format.js';
 import {
   todayTH, isIsoDate, isSaneDate, INSANE_DATE_MESSAGE, ALL_STATUSES, CLEARS_BILLED_DATE,
   phoneError, normalizePhones, PROJECT_STATUSES,
@@ -862,7 +862,7 @@ export async function uploadFile(projectId, file, fileType, uploaderName = null,
   }
 
   // 2. Insert file record (with optional content_text for search)
-  const baseName = file.name.replace(/\.\w+$/, '').replace(/_(rev\s*\d+|v\d+|\d{4}-\d{2}-\d{2})$/i, '');
+  const baseName = storedBaseName(file.name);
   const ext = file.name.split('.').pop();
 
   const insertData = {
@@ -986,7 +986,7 @@ const newestFirst = (a, b) =>
 // and exactly one is_latest (the newest) is enforced, fixing up with further updates (max 3 rounds, then
 // one last verification read). A fix-up that matches 0 rows is not an error by itself (someone else may
 // have fixed it first): the re-read decides.
-async function settleLatest(projectId, type, baseName, newRow) {
+async function settleLatest(projectId, type, baseName, newRow, failMessage = 'อัปโหลดไฟล์แล้ว แต่ตั้งสถานะ "เวอร์ชันล่าสุด" ไม่สำเร็จ — กรุณารีเฟรชหน้า') {
   const family = () =>
     supabase.from('files').select('id, is_latest, created_at').eq('project_id', projectId).eq('type', type).eq('base_name', baseName);
   const write = (patch) =>
@@ -1015,7 +1015,178 @@ async function settleLatest(projectId, type, baseName, newRow) {
     }
   }
   reportAuthProblem('denied');
-  throw new AppError('อัปโหลดไฟล์แล้ว แต่ตั้งสถานะ "เวอร์ชันล่าสุด" ไม่สำเร็จ — กรุณารีเฟรชหน้า', 'latest_unsettled');
+  throw new AppError(failMessage, 'latest_unsettled');
+}
+
+// ---- document type (category) ----
+// Rows of one project whose base_name is in `bases`, read in chunks that keep the request URL short (Thai names
+// grow a lot when URL-encoded), paged past PostgREST's 1000-row cap. Names with a quote or backslash are read one
+// by one (postgrest-js does not escape them inside .in()).
+async function rowsByBaseName(projectId, bases, columns, refine = (q) => q) {
+  const chunks = [];
+  let cur = [];
+  let size = 0;
+  for (const base of bases) {
+    if (/["\\]/.test(base)) {
+      chunks.push({ one: base });
+      continue;
+    }
+    const len = encodeURIComponent(base).length + 3;
+    if (cur.length && (size + len > 4000 || cur.length >= 50)) {
+      chunks.push({ many: cur });
+      cur = [];
+      size = 0;
+    }
+    cur.push(base);
+    size += len;
+  }
+  if (cur.length) chunks.push({ many: cur });
+  const rows = [];
+  for (const c of chunks) {
+    for (let from = 0; from < 20000; from += 1000) {
+      let q = supabase.from('files').select(columns).eq('project_id', projectId);
+      q = c.one !== undefined ? q.eq('base_name', c.one) : q.in('base_name', c.many);
+      const { data, error } = await refine(q).order('id', { ascending: true }).range(from, from + 999);
+      if (error) throw error;
+      rows.push(...(data || []));
+      if (!data || data.length < 1000) break;
+    }
+  }
+  return rows;
+}
+
+// The type a NEW upload with "auto" classification should take: the type of the documents already in the
+// project with the same base_name AND extension (so a corrected type sticks for the next version).
+// -> { [fileName]: type } only where those rows agree on exactly one type.
+export async function fetchFamilyTypes(projectId, fileNames) {
+  const names = [...new Set((fileNames || []).filter(Boolean))];
+  const bases = [...new Set(names.map(storedBaseName).filter(Boolean))];
+  if (!projectId || !bases.length) return {};
+  const rows = await rowsByBaseName(projectId, bases, 'id, base_name, ext, type');
+  const out = {};
+  for (const name of names) {
+    const base = storedBaseName(name);
+    const ext = name.split('.').pop().toLowerCase();
+    const types = new Set(
+      rows.filter((r) => r.base_name === base && String(r.ext || '').toLowerCase() === ext && r.type).map((r) => r.type)
+    );
+    if (types.size === 1) out[name] = [...types][0];
+  }
+  return out;
+}
+
+const TYPE_NETWORK_MESSAGE = 'เชื่อมต่อระบบไม่ได้ กรุณาลองใหม่อีกครั้ง';
+const typeError = (error, status) => {
+  if (status === 0 || isNetworkError(error)) return new AppError(TYPE_NETWORK_MESSAGE, 'network', { cause: error });
+  const mapped = writeError(error);
+  return mapped instanceof AppError ? mapped : new AppError('เปลี่ยนประเภทเอกสารไม่สำเร็จ กรุณาลองใหม่อีกครั้ง', 'write_failed', { cause: error });
+};
+const RETYPE_PARTIAL = 'ย้ายได้บางเวอร์ชันเท่านั้น (เวอร์ชันที่เป็นข้อมูลเก่าย้ายไม่สำเร็จ) — เปลี่ยนประเภทของรายการที่เหลืออีกครั้ง';
+
+// Which of these document names already exist in `type` (-> a move there would merge histories).
+export async function fetchNamesInType(projectId, type, baseNames) {
+  const bases = [...new Set((baseNames || []).filter(Boolean))];
+  if (!projectId || !bases.length) return [];
+  try {
+    const rows = await rowsByBaseName(projectId, bases, 'id, base_name', (q) => q.eq('type', type));
+    return [...new Set(rows.map((r) => r.base_name))];
+  } catch (error) {
+    throw typeError(error);
+  }
+}
+
+const RETYPE_UNSETTLED =
+  'เปลี่ยนประเภทแล้ว แต่ตั้งสถานะ "เวอร์ชันล่าสุด" ไม่สำเร็จ — ให้เปลี่ยนเอกสารนี้ไปประเภทอื่นแล้วเปลี่ยนกลับอีกครั้ง';
+
+// Change the type of a document: EVERY version of it (project + current type + base_name of the row
+// `fileId`) moves in one UPDATE, so the version history stays together. If the target type already has a
+// document with the same base_name the two merge into one history (only with allowMerge: the person confirmed
+// it); the newest upload becomes "latest". `versionIds` = the rows the screen shows as this document: legacy rows
+// the family UPDATE cannot match (null type / base_name) are moved by id.
+// Who: whoever may edit the project (RLS); the files audit trigger records old -> new type.
+// -> { changed: rows moved, merged: boolean, baseName, from, to, _warning? }
+export async function changeDocumentType(fileId, toType, { allowMerge = false, versionIds = [] } = {}) {
+  if (!TYPE_KEYS.includes(toType)) throw new AppError('ประเภทเอกสารไม่ถูกต้อง', 'bad_request');
+  const readRow = () => supabase.from('files').select('id, project_id, type, base_name, name').eq('id', fileId).maybeSingle();
+  const first = await readRow();
+  if (first.error) throw typeError(first.error, first.status);
+  const src = first.data;
+  if (!src) throw new AppError('ไม่พบเอกสารนี้ (อาจถูกลบแล้ว)', 'not_found');
+  const from = src.type;
+  const baseName = src.base_name;
+  if (from === toType) return { changed: 0, merged: false, baseName, from, to: toType };
+
+  // was there already a document of this name in the target type?
+  let merged = false;
+  if (baseName !== null) {
+    const { data, error, status } = await supabase
+      .from('files').select('id').eq('project_id', src.project_id).eq('type', toType).eq('base_name', baseName).limit(1);
+    if (error) throw typeError(error, status);
+    merged = (data || []).length > 0;
+  }
+  if (merged && !allowMerge) {
+    throw new AppError('ประเภทปลายทางมีเอกสารชื่อเดียวกันแล้ว (อาจเพิ่งมีคนอัปโหลด) — เปิดหน้าต่างเปลี่ยนประเภทใหม่เพื่อยืนยันการรวม', 'merge_unconfirmed');
+  }
+
+  let q = supabase.from('files').update({ type: toType });
+  if (baseName === null) q = q.eq('id', src.id); // legacy row without a base_name: just itself
+  else {
+    q = q.eq('project_id', src.project_id).eq('base_name', baseName);
+    q = from === null ? q.is('type', null) : q.eq('type', from);
+  }
+  const upd = await q.select('id');
+  let moved = upd.data;
+  if (upd.error) {
+    // a lost answer does not mean nothing happened: look before reporting failure
+    const check = await readRow();
+    if (check.error || check.data?.type !== toType) throw typeError(upd.error, upd.status);
+    // count what really moved
+    const seen = versionIds.length
+      ? await supabase.from('files').select('id').eq('project_id', src.project_id).eq('type', toType).in('id', versionIds)
+      : { data: null };
+    moved = seen.data?.length ? seen.data : [{ id: src.id }];
+  } else requireAffected(moved);
+
+  const result = { changed: moved.length, merged, baseName, from, to: toType };
+  const left = (versionIds || []).filter((id) => !moved.some((m) => m.id === id));
+  let partial = false;
+  if (left.length) {
+    const extra = await supabase.from('files').update({ type: toType }).eq('project_id', src.project_id).in('id', left).select('id');
+    result.changed += extra.data?.length || 0;
+    partial = !!extra.error || (extra.data?.length || 0) < left.length;
+  }
+  // legacy rows without a type are shown as "อื่นๆ": when a document of that name moves there they are the same history
+  if (toType === 'other' && baseName !== null) {
+    const legacy = await supabase.from('files').update({ type: toType }).eq('project_id', src.project_id).eq('base_name', baseName).is('type', null).select('id');
+    result.changed += legacy.data?.length || 0;
+    if (legacy.error) partial = true;
+  }
+  // exactly one "latest" in the resulting history (needed after a merge; harmless otherwise); one retry
+  if (baseName !== null) {
+    const settle = async () => {
+      const { data, error } = await supabase
+        .from('files').select('id, is_latest, created_at').eq('project_id', src.project_id).eq('type', toType).eq('base_name', baseName);
+      if (error) throw writeError(error);
+      const winner = [...(data || [])].sort(newestFirst)[0];
+      if (winner) await settleLatest(src.project_id, toType, baseName, winner, RETYPE_UNSETTLED);
+    };
+    try {
+      await settle().catch(settle);
+    } catch (_) {
+      result._warning = RETYPE_UNSETTLED;
+    }
+  }
+  try {
+    await logActivity(
+      src.project_id,
+      'change_type',
+      `เปลี่ยนประเภทเอกสาร "${baseName ?? src.name}" จาก ${TYPE_LABEL[from] || from || 'ไม่ระบุ'} เป็น ${TYPE_LABEL[toType]} (${result.changed} เวอร์ชัน)`
+    );
+  } catch (_) {
+    /* timeline entry only; the audit log is written by the database */
+  }
+  if (partial) throw new AppError(RETYPE_PARTIAL, 'partial');
+  return result;
 }
 
 // Update content_text for existing file (used for reindexing)
